@@ -42,6 +42,7 @@ export interface VideoItem {
   category: string;
   access: 'Free Preview' | 'Enrolled Students';
   isUnlocked: boolean;
+  allowedGmails?: string[];
   sourceType: 'upload' | 'url';
   url?: string;
   fileName?: string;

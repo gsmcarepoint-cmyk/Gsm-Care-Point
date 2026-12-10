@@ -34,14 +34,19 @@ import {
 import {
   MAX_VIDEOS_PER_COURSE,
   captureVideoThumbnail,
+  deleteServerVideo,
   deleteVideoBlob,
   extractYouTubeId,
   formatFileSize,
   saveVideoBlob,
   saveVideoThumbnail,
+  uploadThumbnailToServer,
+  uploadVideoToServer,
 } from '../utils/videoStorage';
 
 export type EditorTab = 'design' | 'videos' | 'brand' | 'courses' | 'about' | 'contact';
+
+type UploadVisibilityMode = 'approved' | 'selected' | 'private';
 
 interface EditorDrawerProps {
   isOpen: boolean;
@@ -49,6 +54,7 @@ interface EditorDrawerProps {
   onTabChange: (tab: EditorTab) => void;
   onClose: () => void;
   onLockAdmin: () => void;
+  adminAuthPin: string;
   site: SiteContent;
   onChange: (next: SiteContent) => void;
   onReset: () => void;
@@ -107,6 +113,7 @@ export function EditorDrawer({
   onTabChange,
   onClose,
   onLockAdmin,
+  adminAuthPin,
   site,
   onChange,
   onReset,
@@ -119,7 +126,9 @@ export function EditorDrawer({
   const [videoCourseTargetId, setVideoCourseTargetId] = useState<string>(
     () => site.courses[0]?.id ?? 'general',
   );
-  const [videoAccessInput, setVideoAccessInput] = useState<'Free Preview' | 'Enrolled Students'>('Free Preview');
+  const [videoAccessInput, setVideoAccessInput] = useState<'Free Preview' | 'Enrolled Students'>('Enrolled Students');
+  const [uploadVisibility, setUploadVisibility] = useState<UploadVisibilityMode>('approved');
+  const [uploadSelectedGmails, setUploadSelectedGmails] = useState<string[]>([]);
   const [videoDescInput, setVideoDescInput] = useState('');
   const [uploadBusy, setUploadBusy] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<string | null>(null);
@@ -201,6 +210,19 @@ export function EditorDrawer({
     ).length;
   };
 
+  const getEffectiveUploadVisibility = () => {
+    if (uploadVisibility === 'private') {
+      return {isUnlocked: false, allowedGmails: [] as string[]};
+    }
+    if (uploadVisibility === 'selected') {
+      return {
+        isUnlocked: true,
+        allowedGmails: uploadSelectedGmails.map((g) => g.trim().toLowerCase()).filter(Boolean),
+      };
+    }
+    return {isUnlocked: true, allowedGmails: [] as string[]};
+  };
+
   const handleUploadFilesToTarget = async (
     files: FileList | null,
     targetId: string,
@@ -208,6 +230,10 @@ export function EditorDrawer({
   ) => {
     if (!files || files.length === 0) return;
     setVideoError(null);
+    if (uploadVisibility === 'selected' && uploadSelectedGmails.length === 0) {
+      setVideoError('Select at least one approved Gmail, or switch visibility to All Approved Gmails / Private.');
+      return;
+    }
     const {courseId, category} = getTargetInfo(targetId);
     const existingCount = countVideosForTarget(targetId, category);
     const remainingSlots = MAX_VIDEOS_PER_COURSE - existingCount;
@@ -226,6 +252,7 @@ export function EditorDrawer({
       );
     }
 
+    const visibility = getEffectiveUploadVisibility();
     setUploadBusy(true);
     try {
       const uploadedItems: VideoItem[] = [];
@@ -235,12 +262,17 @@ export function EditorDrawer({
           setVideoError(`"${file.name}" is not a supported video file.`);
           continue;
         }
-        setUploadProgress(`Saving video ${i + 1} of ${selectedFiles.length}...`);
+        setUploadProgress(`Uploading video ${i + 1} of ${selectedFiles.length}...`);
         const id = `vid-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`;
-        await saveVideoBlob(id, file);
+        const serverSaved = await uploadVideoToServer(id, file, file.name, adminAuthPin);
+        await saveVideoBlob(id, file).catch(() => {});
         const thumb = await captureVideoThumbnail(file);
         if (thumb) {
           await saveVideoThumbnail(id, thumb).catch(() => {});
+          await uploadThumbnailToServer(id, thumb, adminAuthPin);
+        }
+        if (!serverSaved) {
+          setVideoError(`"${file.name}" saved locally only — server upload did not complete.`);
         }
         const cleanTitle = file.name.replace(/\.[^.]+$/, '').replace(/[-_]+/g, ' ').trim();
         uploadedItems.push({
@@ -250,7 +282,8 @@ export function EditorDrawer({
           description: 'Uploaded practical repair lesson.',
           category,
           access,
-          isUnlocked: false,
+          isUnlocked: visibility.isUnlocked,
+          allowedGmails: visibility.allowedGmails,
           sourceType: 'upload',
           fileName: file.name,
           fileSize: file.size,
@@ -261,7 +294,7 @@ export function EditorDrawer({
         updateField('videos', [...site.videos, ...uploadedItems]);
       }
     } catch {
-      setVideoError('Could not save video file in browser storage.');
+      setVideoError('Could not upload video file.');
     } finally {
       setUploadBusy(false);
       setUploadProgress(null);
@@ -281,12 +314,17 @@ export function EditorDrawer({
       setVideoError('Enter a YouTube link or direct video URL.');
       return false;
     }
+    if (uploadVisibility === 'selected' && uploadSelectedGmails.length === 0) {
+      setVideoError('Select at least one approved Gmail, or switch visibility to All Approved Gmails / Private.');
+      return false;
+    }
     const {courseId, category} = getTargetInfo(targetId);
     const existingCount = countVideosForTarget(targetId, category);
     if (existingCount >= MAX_VIDEOS_PER_COURSE) {
       setVideoError(`Maximum ${MAX_VIDEOS_PER_COURSE} videos reached for this course.`);
       return false;
     }
+    const visibility = getEffectiveUploadVisibility();
     const id = `vid-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     const newVideo: VideoItem = {
       id,
@@ -296,7 +334,8 @@ export function EditorDrawer({
         rawDesc.trim() || 'Step-by-step mobile servicing and repair walkthrough.',
       category,
       access,
-      isUnlocked: false,
+      isUnlocked: visibility.isUnlocked,
+      allowedGmails: visibility.allowedGmails,
       sourceType: 'url',
       url,
       createdAt: new Date().toISOString(),
@@ -328,6 +367,21 @@ export function EditorDrawer({
     );
   };
 
+  const handleToggleVideoSpecificGmail = (videoId: string, gmail: string) => {
+    const normalized = gmail.trim().toLowerCase();
+    updateField(
+      'videos',
+      site.videos.map((v) => {
+        if (v.id !== videoId) return v;
+        const current = (v.allowedGmails || []).map((g) => g.trim().toLowerCase());
+        const next = current.includes(normalized)
+          ? current.filter((g) => g !== normalized)
+          : [...current, normalized];
+        return {...v, isUnlocked: true, allowedGmails: next};
+      }),
+    );
+  };
+
   const handleSetAllCourseVideosUnlock = (
     courseId: string,
     courseTitle: string,
@@ -345,6 +399,7 @@ export function EditorDrawer({
 
   const handleDeleteVideo = async (video: VideoItem) => {
     if (video.sourceType === 'upload') {
+      await deleteServerVideo(video.id, adminAuthPin);
       try {
         await deleteVideoBlob(video.id);
       } catch {
@@ -764,7 +819,7 @@ export function EditorDrawer({
                   </span>
                 </div>
                 <p className="mt-1 text-xs text-slate-600">
-                  New videos start <strong>Private (Only You)</strong>. When you click <strong>Unlock</strong>, only your approved Gmails above can see them.
+                  Uploaded videos sync to the server so approved Gmail users can watch on any device, while public visitors see nothing.
                 </p>
 
                 <div className="mt-3 grid grid-cols-2 gap-2">
@@ -796,15 +851,62 @@ export function EditorDrawer({
                   </select>
                 </div>
 
+                <div className="mt-2.5 rounded-lg border border-slate-200 bg-white p-2.5">
+                  <label className="mb-1 block text-[11px] font-bold text-navy">
+                    Who can see newly uploaded videos?
+                  </label>
+                  <select
+                    value={uploadVisibility}
+                    onChange={(e) => setUploadVisibility(e.target.value as UploadVisibilityMode)}
+                    className="w-full rounded-lg border border-slate-200 bg-paper px-2.5 py-1.5 text-xs font-semibold text-navy"
+                  >
+                    <option value="approved">All Approved Gmails (Hidden from Public)</option>
+                    <option value="selected">Selected Gmails Only (Pick Specific Users)</option>
+                    <option value="private">Private (Only Me / Admin)</option>
+                  </select>
+                  {uploadVisibility === 'selected' && (
+                    <div className="mt-2 flex flex-wrap gap-1.5">
+                      {site.allowedGmails.length === 0 ? (
+                        <span className="text-[11px] text-amber-800">
+                          Add approved student Gmails above first.
+                        </span>
+                      ) : (
+                        site.allowedGmails.map((email) => {
+                          const checked = uploadSelectedGmails.includes(email);
+                          return (
+                            <button
+                              key={email}
+                              type="button"
+                              onClick={() =>
+                                setUploadSelectedGmails((prev) =>
+                                  checked ? prev.filter((g) => g !== email) : [...prev, email],
+                                )
+                              }
+                              className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-semibold ${
+                                checked
+                                  ? 'border-emerald-500 bg-emerald-50 text-emerald-800'
+                                  : 'border-slate-200 bg-white text-slate-600'
+                              }`}
+                            >
+                              <Check className={`h-3 w-3 ${checked ? 'opacity-100' : 'opacity-25'}`} />
+                              <span>{email}</span>
+                            </button>
+                          );
+                        })
+                      )}
+                    </div>
+                  )}
+                </div>
+
                 <label className="mt-3 flex cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed border-[#18c6d9]/50 bg-white px-4 py-5 text-center transition hover:border-cyan hover:bg-[#f9feff]">
                   <Film className="h-7 w-7 text-[#078da7]" />
                   <span className="text-xs font-bold text-navy">
                     {uploadBusy
-                      ? uploadProgress || 'Saving videos...'
+                      ? uploadProgress || 'Uploading videos...'
                       : 'Click to select up to 50 video files at once'}
                   </span>
                   <span className="text-[11px] text-slate-500">
-                    MP4, WebM, MOV supported · Saved privately until unlocked
+                    MP4, WebM, MOV supported · Synced for approved users
                   </span>
                   <input
                     type="file"
@@ -1049,6 +1151,55 @@ export function EditorDrawer({
                           }}
                           className="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-xs text-ink"
                         />
+                        {video.isUnlocked && site.allowedGmails.length > 0 && (
+                          <div className="rounded-lg border border-slate-200 bg-paper p-2">
+                            <div className="mb-1.5 flex items-center justify-between gap-2">
+                              <span className="text-[10px] font-bold uppercase tracking-wider text-slate-600">
+                                {video.allowedGmails && video.allowedGmails.length > 0
+                                  ? `Visible to ${video.allowedGmails.length} Selected Gmail(s)`
+                                  : 'Visible to All Approved Gmails'}
+                              </span>
+                              {video.allowedGmails && video.allowedGmails.length > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    updateField(
+                                      'videos',
+                                      site.videos.map((item) =>
+                                        item.id === video.id
+                                          ? {...item, allowedGmails: []}
+                                          : item,
+                                      ),
+                                    )
+                                  }
+                                  className="text-[10px] font-bold text-[#078da7] hover:underline"
+                                >
+                                  Allow All Approved
+                                </button>
+                              )}
+                            </div>
+                            <div className="flex flex-wrap gap-1">
+                              {site.allowedGmails.map((email) => {
+                                const specificList = video.allowedGmails || [];
+                                const isChecked = specificList.includes(email);
+                                return (
+                                  <button
+                                    key={email}
+                                    type="button"
+                                    onClick={() => handleToggleVideoSpecificGmail(video.id, email)}
+                                    className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-semibold ${
+                                      specificList.length === 0 || isChecked
+                                        ? 'border-emerald-300 bg-emerald-50 text-emerald-800'
+                                        : 'border-slate-200 bg-white text-slate-500'
+                                    }`}
+                                  >
+                                    <span>{email}</span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
                       </div>
                     );
                   })

@@ -184,3 +184,78 @@ export function formatFileSize(bytes?: number): string {
   if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
+
+export async function uploadVideoToServer(
+  id: string,
+  file: Blob,
+  fileName: string,
+  adminPin: string,
+): Promise<boolean> {
+  try {
+    const res = await fetch(`/api/videos/upload?id=${encodeURIComponent(id)}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': file.type || 'application/octet-stream',
+        'x-admin-pin': adminPin,
+        'x-file-name': encodeURIComponent(fileName),
+        'x-mime-type': file.type || 'video/mp4',
+      },
+      body: file,
+    });
+    if (!res.ok) return false;
+    const data = (await res.json().catch(() => null)) as {ok?: boolean} | null;
+    return data?.ok === true;
+  } catch {
+    return false;
+  }
+}
+
+export async function uploadThumbnailToServer(
+  id: string,
+  dataUrl: string,
+  adminPin: string,
+): Promise<boolean> {
+  try {
+    const res = await fetch(`/api/videos/${encodeURIComponent(id)}/thumb`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-admin-pin': adminPin,
+      },
+      body: JSON.stringify({dataUrl}),
+    });
+    if (!res.ok) return false;
+    const data = (await res.json().catch(() => null)) as {ok?: boolean} | null;
+    return data?.ok === true;
+  } catch {
+    return false;
+  }
+}
+
+export async function deleteServerVideo(id: string, adminPin: string): Promise<void> {
+  try {
+    await fetch(`/api/videos/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      headers: {
+        'x-admin-pin': adminPin,
+      },
+    });
+  } catch {
+    // Ignore cleanup errors
+  }
+}
+
+export function buildProtectedMediaUrl(
+  kind: 'videos' | 'thumbs',
+  id: string,
+  auth: {adminPin?: string; gmail?: string},
+): string {
+  const params = new URLSearchParams();
+  if (auth.adminPin) {
+    params.set('adminPin', auth.adminPin);
+  } else if (auth.gmail) {
+    params.set('gmail', auth.gmail.trim().toLowerCase());
+  }
+  const qs = params.toString();
+  return `/api/${kind}/${encodeURIComponent(id)}${qs ? `?${qs}` : ''}`;
+}

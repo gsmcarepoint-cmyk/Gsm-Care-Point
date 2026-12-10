@@ -52,7 +52,9 @@ import {
 import {generateStandaloneHtml} from './utils/exportHtml';
 import {
   MAX_VIDEOS_PER_COURSE,
+  buildProtectedMediaUrl,
   captureVideoThumbnail,
+  deleteServerVideo,
   deleteVideoBlob,
   extractYouTubeId,
   formatFileSize,
@@ -60,7 +62,11 @@ import {
   getVideoThumbnail,
   saveVideoBlob,
   saveVideoThumbnail,
+  uploadThumbnailToServer,
+  uploadVideoToServer,
 } from './utils/videoStorage';
+
+const ADMIN_PIN_SESSION_KEY = 'gsm_care_point_admin_pin_v1';
 
 function CourseIcon({icon}: {icon: CourseIconKey}) {
   const props = {className: 'h-12 w-12 text-white stroke-[1.6]'};
@@ -299,8 +305,9 @@ function loadSavedSite(): SiteContent {
           )
         : DEFAULT_SITE_CONTENT.allowedGmails,
       activeDesign: (() => {
-        const bgRestoreKey = 'gsm_care_point_bg_restored_v1';
+        const bgRestoreKey = 'gsm_care_point_bg_restored_v2';
         if (localStorage.getItem(bgRestoreKey) !== '1') {
+          localStorage.removeItem('gsm_care_point_bg_restored_v1');
           localStorage.setItem(bgRestoreKey, '1');
           return BUILT_IN_DESIGNS[0];
         }
@@ -327,11 +334,24 @@ export default function App() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [isAdminUnlocked, setIsAdminUnlocked] = useState<boolean>(() => {
     try {
-      return sessionStorage.getItem(ADMIN_SESSION_KEY) === '1';
+      return (
+        sessionStorage.getItem(ADMIN_SESSION_KEY) === '1' &&
+        Boolean(sessionStorage.getItem(ADMIN_PIN_SESSION_KEY))
+      );
     } catch {
       return false;
     }
   });
+  const [adminAuthPin, setAdminAuthPin] = useState<string>(() => {
+    try {
+      return sessionStorage.getItem(ADMIN_PIN_SESSION_KEY) || '';
+    } catch {
+      return '';
+    }
+  });
+  const [serverHasRestrictedVideos, setServerHasRestrictedVideos] = useState(false);
+  const [serverVerifiedStudent, setServerVerifiedStudent] = useState(false);
+  const [serverHydrated, setServerHydrated] = useState(false);
   const [pinModalOpen, setPinModalOpen] = useState(false);
   const [pinInput, setPinInput] = useState('');
   const [pinError, setPinError] = useState<string | null>(null);
@@ -387,15 +407,147 @@ export default function App() {
     }
   };
 
-  // Sync site edits to localStorage & document title
+  // Sync site edits to localStorage & document title (only full admin cache or public site when not student)
   useEffect(() => {
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(site));
+      if (isAdminUnlocked || !serverHydrated) {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(site));
+      }
     } catch {
       // Ignore storage quota issues
     }
     document.title = `${site.brandName} | Mobile Repair Academy`;
-  }, [site]);
+  }, [site, isAdminUnlocked, serverHydrated]);
+
+  // Fetch shared website data & authorized videos from server across all devices
+  useEffect(() => {
+    let active = true;
+
+    async function syncFromServer() {
+      try {
+        const headers: Record<string, string> = {};
+        if (isAdminUnlocked && adminAuthPin) {
+          headers['x-admin-pin'] = adminAuthPin;
+        } else if (studentGmail) {
+          headers['x-student-gmail'] = studentGmail;
+        }
+        const res = await fetch('/api/site', {headers, cache: 'no-store'});
+        if (!res.ok || !active) return;
+        const payload = (await res.json()) as {
+          exists: boolean;
+          role: 'admin' | 'student' | 'public';
+          hasRestrictedVideos?: boolean;
+          site: Partial<SiteContent> | null;
+        };
+        if (!active) return;
+        setServerHasRestrictedVideos(Boolean(payload.hasRestrictedVideos));
+        setServerVerifiedStudent(payload.role === 'student');
+
+        if (payload.exists && payload.site) {
+          const remote = payload.site;
+          setSite((prev) => ({
+            ...DEFAULT_SITE_CONTENT,
+            ...prev,
+            ...remote,
+            adminPin:
+              payload.role === 'admin' && remote.adminPin
+                ? remote.adminPin
+                : prev.adminPin,
+            allowedGmails:
+              payload.role === 'admin' && Array.isArray(remote.allowedGmails)
+                ? remote.allowedGmails
+                : payload.role === 'admin'
+                  ? prev.allowedGmails
+                  : [],
+            videos: Array.isArray(remote.videos) ? remote.videos : [],
+          }));
+        } else if (!payload.exists && isAdminUnlocked && adminAuthPin) {
+          // Initialize server with owner's existing local site & videos
+          await fetch('/api/site', {
+            method: 'PUT',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-admin-pin': adminAuthPin,
+            },
+            body: JSON.stringify(site),
+          });
+        }
+
+        // Migrate any local IndexedDB video files missing on the server when admin is unlocked
+        if (isAdminUnlocked && adminAuthPin) {
+          const currentVideos =
+            payload.exists && Array.isArray(payload.site?.videos)
+              ? payload.site.videos
+              : site.videos;
+          const uploadVideos = currentVideos.filter((v) => v.sourceType === 'upload');
+          if (uploadVideos.length > 0) {
+            const ids = uploadVideos.map((v) => v.id).join(',');
+            const existsRes = await fetch(`/api/videos/exists?ids=${encodeURIComponent(ids)}`, {
+              headers: {'x-admin-pin': adminAuthPin},
+            });
+            if (existsRes.ok) {
+              const existsData = (await existsRes.json()) as {existingIds?: string[]};
+              const onServer = new Set(existsData.existingIds || []);
+              for (const vid of uploadVideos) {
+                if (!onServer.has(vid.id)) {
+                  const blob = await getVideoBlob(vid.id).catch(() => null);
+                  if (blob) {
+                    await uploadVideoToServer(
+                      vid.id,
+                      blob,
+                      vid.fileName || `${vid.title}.mp4`,
+                      adminAuthPin,
+                    );
+                  }
+                  const thumb = await getVideoThumbnail(vid.id).catch(() => null);
+                  if (thumb) {
+                    await uploadThumbnailToServer(vid.id, thumb, adminAuthPin);
+                  }
+                }
+              }
+            }
+          }
+        }
+      } catch {
+        // Offline / static export fallback uses local state
+      } finally {
+        if (active) setServerHydrated(true);
+      }
+    }
+
+    void syncFromServer();
+    return () => {
+      active = false;
+    };
+  }, [isAdminUnlocked, adminAuthPin, studentGmail]);
+
+  // Persist admin edits to server automatically
+  useEffect(() => {
+    if (!isAdminUnlocked || !adminAuthPin || !serverHydrated) return;
+    const timer = window.setTimeout(() => {
+      void fetch('/api/site', {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-admin-pin': adminAuthPin,
+        },
+        body: JSON.stringify(site),
+      })
+        .then((res) => {
+          const nextPin = site.adminPin.trim();
+          if (res.ok && nextPin && nextPin !== adminAuthPin) {
+            setAdminAuthPin(nextPin);
+            try {
+              sessionStorage.setItem(ADMIN_PIN_SESSION_KEY, nextPin);
+            } catch {
+              // Ignore
+            }
+          }
+        })
+        .catch(() => {});
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [site, isAdminUnlocked, adminAuthPin, serverHydrated]);
 
   // Apply dynamic website design tokens across CSS custom properties
   useEffect(() => {
@@ -468,17 +620,25 @@ export default function App() {
   );
 
   const isApprovedStudent = Boolean(
-    studentGmail && normalizedAllowedGmails.includes(studentGmail.trim().toLowerCase()),
+    studentGmail &&
+      (serverVerifiedStudent ||
+        normalizedAllowedGmails.includes(studentGmail.trim().toLowerCase())),
   );
 
   const canViewVideos = isAdminUnlocked || isApprovedStudent;
 
-  // Strict access: only Owner sees all videos; approved Gmails see unlocked videos; everyone else sees zero
+  // Strict access: only Owner sees all videos; approved Gmails see unlocked videos allowed for them; everyone else sees zero
   const visibleVideos = useMemo(() => {
     if (isAdminUnlocked) return site.videos;
     if (!isApprovedStudent) return [];
-    return site.videos.filter((v) => v.isUnlocked);
-  }, [isAdminUnlocked, isApprovedStudent, site.videos]);
+    const normalizedStudent = studentGmail.trim().toLowerCase();
+    return site.videos.filter((v) => {
+      if (!v.isUnlocked) return false;
+      const perVideo = (v.allowedGmails || []).map((g) => g.trim().toLowerCase()).filter(Boolean);
+      if (perVideo.length === 0) return true;
+      return perVideo.includes(normalizedStudent);
+    });
+  }, [isAdminUnlocked, isApprovedStudent, studentGmail, site.videos]);
 
   useEffect(() => {
     if (!canViewVideos) {
@@ -487,21 +647,26 @@ export default function App() {
     }
   }, [canViewVideos]);
 
-  // Load lightweight JPEG thumbnails from IndexedDB (scales smoothly to 50+ videos/course)
+  // Load thumbnails from IndexedDB or protected server endpoint
   useEffect(() => {
     let active = true;
 
     async function loadThumbnails() {
       const entries: [string, string][] = [];
+      const auth = isAdminUnlocked ? {adminPin: adminAuthPin} : {gmail: studentGmail};
       for (const item of visibleVideos) {
         if (item.sourceType === 'upload') {
           try {
             const thumb = await getVideoThumbnail(item.id);
             if (thumb && active) {
               entries.push([item.id, thumb]);
+              continue;
             }
           } catch {
-            // Ignore unreadable thumbnails
+            // Fall through to server thumbnail
+          }
+          if (active && (auth.adminPin || auth.gmail)) {
+            entries.push([item.id, buildProtectedMediaUrl('thumbs', item.id, auth)]);
           }
         }
       }
@@ -514,9 +679,9 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [visibleVideos]);
+  }, [visibleVideos, isAdminUnlocked, adminAuthPin, studentGmail]);
 
-  // Load full video Blob from IndexedDB ONLY on demand when the player modal opens
+  // Stream uploaded videos from protected server endpoint (with IndexedDB fallback)
   useEffect(() => {
     let active = true;
     let objectUrl: string | null = null;
@@ -530,6 +695,25 @@ export default function App() {
       setActiveVideoLoading(true);
       setActiveVideoUrl(null);
       try {
+        const auth = isAdminUnlocked ? {adminPin: adminAuthPin} : {gmail: studentGmail};
+        if (auth.adminPin || auth.gmail) {
+          const streamUrl = buildProtectedMediaUrl('videos', activeVideo.id, auth);
+          const headRes = await fetch(streamUrl, {
+            method: 'GET',
+            headers: {Range: 'bytes=0-0'},
+          }).catch(() => null);
+          const streamType = headRes?.headers.get('content-type') || '';
+          if (
+            headRes &&
+            (headRes.ok || headRes.status === 206) &&
+            !streamType.includes('text/html') &&
+            active
+          ) {
+            setActiveVideoUrl(streamUrl);
+            setActiveVideoLoading(false);
+            return;
+          }
+        }
         const blob = await getVideoBlob(activeVideo.id);
         if (blob && active) {
           objectUrl = URL.createObjectURL(blob);
@@ -549,7 +733,7 @@ export default function App() {
         URL.revokeObjectURL(objectUrl);
       }
     };
-  }, [activeVideo]);
+  }, [activeVideo, isAdminUnlocked, adminAuthPin, studentGmail]);
 
   const videoCategories = useMemo(() => {
     const unique = Array.from(
@@ -634,12 +818,17 @@ export default function App() {
           setCourseUploadError(`"${file.name}" is not a supported video file.`);
           continue;
         }
-        setCourseUploadProgress(`Saving video ${i + 1} of ${selectedFiles.length}...`);
+        setCourseUploadProgress(`Uploading video ${i + 1} of ${selectedFiles.length}...`);
         const id = `vid-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`;
-        await saveVideoBlob(id, file);
+        const serverOk = await uploadVideoToServer(id, file, file.name, adminAuthPin);
+        await saveVideoBlob(id, file).catch(() => {});
         const thumb = await captureVideoThumbnail(file);
         if (thumb) {
           await saveVideoThumbnail(id, thumb).catch(() => {});
+          await uploadThumbnailToServer(id, thumb, adminAuthPin);
+        }
+        if (!serverOk) {
+          setCourseUploadError(`"${file.name}" saved locally only — server upload did not complete.`);
         }
         const cleanTitle = file.name.replace(/\.[^.]+$/, '').replace(/[-_]+/g, ' ').trim();
         uploadedItems.push({
@@ -649,7 +838,8 @@ export default function App() {
           description: 'Uploaded practical repair lesson.',
           category: course.title,
           access: 'Enrolled Students',
-          isUnlocked: false,
+          isUnlocked: true,
+          allowedGmails: [],
           sourceType: 'upload',
           fileName: file.name,
           fileSize: file.size,
@@ -663,7 +853,7 @@ export default function App() {
         }));
       }
     } catch {
-      setCourseUploadError('Could not save video file in browser storage.');
+      setCourseUploadError('Could not upload video file.');
     } finally {
       setCourseUploadBusyId(null);
       setCourseUploadProgress(null);
@@ -691,7 +881,8 @@ export default function App() {
       description: 'Step-by-step mobile servicing and repair walkthrough.',
       category: course.title,
       access: 'Enrolled Students',
-      isUnlocked: false,
+      isUnlocked: true,
+      allowedGmails: [],
       sourceType: 'url',
       url: trimmedUrl,
       createdAt: new Date().toISOString(),
@@ -707,6 +898,7 @@ export default function App() {
   const handleDeleteCourseVideo = async (video: VideoItem) => {
     if (!isAdminUnlocked) return;
     if (video.sourceType === 'upload') {
+      await deleteServerVideo(video.id, adminAuthPin);
       try {
         await deleteVideoBlob(video.id);
       } catch {
@@ -755,7 +947,7 @@ export default function App() {
     }));
   };
 
-  const handleStudentGmailSubmit = (e: React.FormEvent) => {
+  const handleStudentGmailSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setStudentGmailError(null);
     const candidate = studentGmailInput.trim().toLowerCase();
@@ -763,12 +955,36 @@ export default function App() {
       setStudentGmailError('Please enter a valid Gmail address.');
       return;
     }
-    if (!normalizedAllowedGmails.includes(candidate)) {
+
+    let verifiedOnServer = false;
+    try {
+      const res = await fetch('/api/student/verify', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({gmail: candidate}),
+      });
+      const data = (await res.json().catch(() => null)) as {ok?: boolean; error?: string} | null;
+      if (res.ok && data?.ok === true) {
+        verifiedOnServer = true;
+      } else if (data && (res.status === 403 || res.status === 400)) {
+        setStudentGmailError(
+          data.error ||
+            `Access denied for ${candidate}. Only Gmail addresses entered by the owner can view course videos.`,
+        );
+        return;
+      }
+    } catch {
+      // Fallback to local allowlist if offline or static host
+    }
+
+    if (!verifiedOnServer && !normalizedAllowedGmails.includes(candidate)) {
       setStudentGmailError(
         `Access denied for ${candidate}. Only Gmail addresses entered by the owner can view course videos.`,
       );
       return;
     }
+
+    setServerVerifiedStudent(verifiedOnServer);
     setStudentGmail(candidate);
     setStudentGmailInput('');
     setStudentLoginModalOpen(false);
@@ -781,6 +997,7 @@ export default function App() {
 
   const handleStudentGmailSignOut = () => {
     setStudentGmail('');
+    setServerVerifiedStudent(false);
     setActiveVideo(null);
     setActiveCourseId(null);
     try {
@@ -806,32 +1023,57 @@ export default function App() {
     setModal(null);
   };
 
-  const handleUnlockSubmit = (e: React.FormEvent) => {
+  const handleUnlockSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const expectedPin = site.adminPin.trim() || DEFAULT_SITE_CONTENT.adminPin;
-    if (pinInput.trim() === expectedPin) {
-      setIsAdminUnlocked(true);
-      try {
-        sessionStorage.setItem(ADMIN_SESSION_KEY, '1');
-      } catch {
-        // Ignore session storage failures
+    const enteredPin = pinInput.trim();
+    const expectedLocalPin = site.adminPin.trim() || DEFAULT_SITE_CONTENT.adminPin;
+
+    let authorized = false;
+    try {
+      const res = await fetch('/api/admin/verify', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({pin: enteredPin}),
+      });
+      const data = (await res.json().catch(() => null)) as {ok?: boolean} | null;
+      if (res.ok && data?.ok === true) {
+        authorized = true;
+      } else if (res.status === 401 && data?.ok === false) {
+        setPinError('Incorrect admin PIN. Public visitors cannot access this panel.');
+        return;
       }
-      setPinModalOpen(false);
-      setPinInput('');
-      setPinError(null);
-      setEditorTab('design');
-      setEditorOpen(true);
-    } else {
-      setPinError('Incorrect admin PIN. Public visitors cannot access this panel.');
+    } catch {
+      // Fallback to local PIN check if offline or static host
     }
+
+    if (!authorized && enteredPin !== expectedLocalPin) {
+      setPinError('Incorrect admin PIN. Public visitors cannot access this panel.');
+      return;
+    }
+
+    setAdminAuthPin(enteredPin);
+    setIsAdminUnlocked(true);
+    try {
+      sessionStorage.setItem(ADMIN_SESSION_KEY, '1');
+      sessionStorage.setItem(ADMIN_PIN_SESSION_KEY, enteredPin);
+    } catch {
+      // Ignore session storage failures
+    }
+    setPinModalOpen(false);
+    setPinInput('');
+    setPinError(null);
+    setEditorTab('design');
+    setEditorOpen(true);
   };
 
   const handleLockAdmin = () => {
     setEditorOpen(false);
     setIsAdminUnlocked(false);
+    setAdminAuthPin('');
     setActiveVideo((prev) => (prev && !prev.isUnlocked ? null : prev));
     try {
       sessionStorage.removeItem(ADMIN_SESSION_KEY);
+      sessionStorage.removeItem(ADMIN_PIN_SESSION_KEY);
     } catch {
       // Ignore
     }
@@ -1390,7 +1632,7 @@ export default function App() {
                               <span>Lessons ({courseVideos.length})</span>
                             </button>
                           )}
-                          {!canViewVideos && unlockedCount > 0 && (
+                          {!canViewVideos && (unlockedCount > 0 || serverHasRestrictedVideos) && (
                             <button
                               type="button"
                               onClick={() => {
@@ -2749,6 +2991,7 @@ export default function App() {
           onTabChange={setEditorTab}
           onClose={() => setEditorOpen(false)}
           onLockAdmin={handleLockAdmin}
+          adminAuthPin={adminAuthPin}
           site={site}
           onChange={setSite}
           onReset={handleReset}
